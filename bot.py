@@ -1,0 +1,58 @@
+import os, urllib.request, urllib.parse
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone, timedelta
+
+TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT_ID = os.environ["CHAT_ID"]
+
+QUERIES = [
+    "gold price",
+    "Federal Reserve rates",
+    "US inflation CPI",
+    "US dollar index",
+    "Treasury yields",
+    "Middle East gold",
+]
+
+def fetch(query):
+    q = urllib.parse.quote(query + " when:1h")
+    url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
+    with urllib.request.urlopen(url, timeout=30) as r:
+        root = ET.fromstring(r.read())
+    for item in root.iter("item"):
+        yield (
+            item.findtext("title", ""),
+            item.findtext("link", ""),
+            item.findtext("pubDate", ""),
+        )
+
+def main():
+    since = datetime.now(timezone.utc) - timedelta(minutes=65)
+    seen, news = set(), []
+    for q in QUERIES:
+        try:
+            for title, link, pub in fetch(q):
+                try:
+                    if parsedate_to_datetime(pub) < since:
+                        continue
+                except Exception:
+                    pass
+                if title in seen:
+                    continue
+                seen.add(title)
+                news.append(f"• {title}\n{link}")
+        except Exception as e:
+            print("Ошибка по теме", q, e)
+    if not news:
+        print("Новых новостей нет")
+        return
+    text = "🥇 Новости для золота (XAUUSD)\n\n" + "\n\n".join(news[:10])
+    data = urllib.parse.urlencode(
+        {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"}
+    ).encode()
+    urllib.request.urlopen(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
+    )
+
+main()
