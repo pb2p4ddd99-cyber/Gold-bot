@@ -1,4 +1,4 @@
-import os, urllib.request, urllib.parse
+import os, json, urllib.request, urllib.parse
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -13,7 +13,18 @@ QUERIES = [
     "US dollar index",
     "Treasury yields",
     "Middle East gold",
+    "silver price",
+    "EUR USD",
 ]
+
+def tr(text):
+    try:
+        url = ("https://translate.googleapis.com/translate_a/single"
+               "?client=gtx&sl=auto&tl=ru&dt=t&q=" + urllib.parse.quote(text))
+        with urllib.request.urlopen(url, timeout=20) as r:
+            return "".join(p[0] for p in json.loads(r.read())[0])
+    except Exception:
+        return text
 
 def fetch(query):
     q = urllib.parse.quote(query + " when:1h")
@@ -41,7 +52,7 @@ def main():
                 if title in seen:
                     continue
                 seen.add(title)
-                news.append(f"• {title}\n{link}")
+                news.append(f"• {tr(title)}\n{link}")
         except Exception as e:
             print("Ошибка по теме", q, e)
     if not news:
