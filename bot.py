@@ -57,32 +57,76 @@ def collect():
             print("Ошибка по теме", q, e)
     return news[:50]
 
+def ema(values, n):
+    k = 2 / (n + 1)
+    e = values[0]
+    for v in values[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+def rsi(closes, n=14):
+    gains = losses = 0.0
+    for i in range(1, n + 1):
+        d = closes[i] - closes[i - 1]
+        gains += max(d, 0)
+        losses += max(-d, 0)
+    ag, al = gains / n, losses / n
+    for i in range(n + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        ag = (ag * (n - 1) + max(d, 0)) / n
+        al = (al * (n - 1) + max(-d, 0)) / n
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+
 def market_stats(symbol):
-    """Цена, типичный ход за HORIZON_H часов и изменение за последние HORIZON_H часов."""
+    """Цена, типичный ход, тренд, RSI и уровни по часовым свечам."""
     try:
         url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-               + urllib.parse.quote(symbol) + "?interval=1h&range=7d")
+               + urllib.parse.quote(symbol) + "?interval=1h&range=10d")
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         d = json.loads(urllib.request.urlopen(req, timeout=30).read())
         q = d["chart"]["result"][0]["indicators"]["quote"][0]
         bars = [(h, l, c) for h, l, c in zip(q["high"], q["low"], q["close"])
                 if None not in (h, l, c)]
         n = HORIZON_H
-        if len(bars) < n * 5:
+        if len(bars) < 60:
             return None
+        closes = [b[2] for b in bars]
         ranges = []
         for i in range(len(bars) - n + 1):
             w = bars[i:i + n]
             ranges.append((max(b[0] for b in w) - min(b[1] for b in w)) / w[-1][2])
-        price = bars[-1][2]
+        price = closes[-1]
+        e20, e50 = ema(closes, 20), ema(closes, 50)
+        if price > e20 > e50:
+            trend = "вверх"
+        elif price < e20 < e50:
+            trend = "вниз"
+        else:
+            trend = "боковик"
+        recent = bars[-48:]
         return {
             "price": price,
             "typical": sum(ranges) / len(ranges),
-            "change": price / bars[-1 - n][2] - 1,
+            "change": price / closes[-1 - n] - 1,
+            "trend": trend,
+            "rsi": rsi(closes),
+            "high": max(b[0] for b in recent),
+            "low": min(b[1] for b in recent),
         }
     except Exception as e:
         print("Нет данных по цене", symbol, e)
         return None
+
+def fmt_price(x):
+    if x >= 1000:
+        t = f"{x:,.0f}".replace(",", " ")
+    elif x >= 100:
+        t = f"{x:.1f}"
+    elif x >= 10:
+        t = f"{x:.2f}"
+    else:
+        t = f"{x:.4f}"
+    return t.replace(".", ",")
 
 def call_gemini(req):
     for attempt in range(4):
@@ -103,7 +147,10 @@ def analyze(news, stats):
         if s:
             ctx += (f"{code}: цена {s['price']:.5g}, за последние {HORIZON_H} ч "
                     f"изменение {s['change']*100:+.2f}%, типичный ход за {HORIZON_H} ч "
-                    f"{s['typical']*100:.2f}%\n")
+                    f"{s['typical']*100:.2f}%, часовой тренд: {s['trend']}, "
+                    f"RSI {s['rsi']:.0f}, максимум 2 дней {s['high']:.5g} "
+                    f"({(s['high']/s['price']-1)*100:+.2f}%), минимум 2 дней "
+                    f"{s['low']:.5g} ({(s['low']/s['price']-1)*100:+.2f}%)\n")
     prompt = (
         "Ты аналитик финансовых рынков. Ниже свежие заголовки новостей.\n"
         f"Для каждого актива из списка ({codes}) оцени, куда новости вероятнее всего "
@@ -114,7 +161,10 @@ def analyze(news, stats):
         "Если для актива нет значимых новостей или они противоречат друг другу, "
         "ставь neutral и низкую уверенность. Не завышай уверенность. "
         "Если цена уже заметно подвинулась в сторону новости (сопоставимо с типичным "
-        "ходом), снижай уверенность: возможно, это уже в цене.\n"
+        "ходом), снижай уверенность: возможно, это уже в цене. "
+        "Если новости и график (тренд, RSI) противоречат друг другу, ставь neutral "
+        "или заметно снижай уверенность. Если цена вплотную к максимуму или минимуму "
+        "в сторону сигнала, или RSI в крайней зоне, упомяни это в поле against.\n"
         + ("Рыночный контекст:\n" + ctx if ctx else "")
         + "Ответь ТОЛЬКО JSON, где ключи это коды активов:\n"
         '{"XAUUSD": {"bias": "up" | "down" | "neutral", "confidence": число 0-100, '
@@ -147,6 +197,9 @@ def send(text):
     urllib.request.urlopen(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
     )
+
+def pct_str(p):
+    return f"{p:+.1f}%".replace(".", ",")
 
 def fmt_move(info, s):
     pct = s["typical"] * 100
@@ -186,6 +239,11 @@ def build_message(res, news, stats):
             b += f"\n⚠️ Против: {a['against']}"
         s = stats.get(code)
         if s:
+            b += (f"\n📈 График: тренд {s['trend']} • RSI {s['rsi']:.0f}"
+                  f"\n   Сопротивление {fmt_price(s['high'])} "
+                  f"({pct_str((s['high']/s['price']-1)*100)}) • "
+                  f"поддержка {fmt_price(s['low'])} "
+                  f"({pct_str((s['low']/s['price']-1)*100)})")
             b += f"\nТипичный ход за {HORIZON_H} ч: {fmt_move(info, s)}"
         for i in a.get("key_indices", [])[:1]:
             if isinstance(i, int) and 1 <= i <= len(news):
