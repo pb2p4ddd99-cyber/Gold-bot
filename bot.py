@@ -1,4 +1,4 @@
-import os, json, re, urllib.request, urllib.parse
+import os, json, re, time, urllib.request, urllib.parse, urllib.error
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -53,6 +53,17 @@ def collect():
             print("Ошибка по теме", q, e)
     return news[:40]
 
+def call_gemini(req):
+    for attempt in range(4):
+        try:
+            return json.loads(urllib.request.urlopen(req, timeout=60).read())
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 503) and attempt < 3:
+                print("Gemini занят, повтор через", 15 * (attempt + 1), "сек")
+                time.sleep(15 * (attempt + 1))
+                continue
+            raise
+
 def analyze(news):
     lines = "\n".join(f"{i+1}. {t}" for i, (t, _) in enumerate(news))
     prompt = (
@@ -76,7 +87,7 @@ def analyze(news):
         json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY},
     )
-    data = json.loads(urllib.request.urlopen(req, timeout=60).read())
+    data = call_gemini(req)
     text = data["candidates"][0]["content"]["parts"][0]["text"]
     text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
     result = json.loads(text)
@@ -97,7 +108,13 @@ def main():
     if not news:
         print("Новых новостей нет")
         return
-    res = analyze(news)
+    try:
+        res = analyze(news)
+    except urllib.error.HTTPError as e:
+        if e.code in (429, 500, 503):
+            print("Gemini временно недоступен, пропускаю этот запуск:", e.code)
+            return
+        raise
     bias = res.get("bias", "neutral")
     conf = int(res.get("confidence", 0))
     print("Результат:", bias, conf)
