@@ -9,7 +9,7 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 MODEL = "gemini-flash-latest"
 MIN_CONFIDENCE = 65   # присылать только если уверенность не ниже (в %)
-WINDOW_MIN = 35       # брать новости за последние N минут
+WINDOW_MIN = 20       # брать новости за последние N минут
 HORIZON_H = 4         # горизонт оценки в часах
 
 ASSETS = {
@@ -129,17 +129,6 @@ def fmt_price(x):
     return t.replace(".", ",")
 
 def call_gemini(req):
-    for attempt in range(4):
-        try:
-            return json.loads(urllib.request.urlopen(req, timeout=60).read())
-        except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 503) and attempt < 3:
-                print("Gemini занят, повтор через", 15 * (attempt + 1), "сек")
-                time.sleep(15 * (attempt + 1))
-                continue
-            raise
-
-def call_gemini(req):
     for attempt in range(3):
         try:
             return json.loads(urllib.request.urlopen(req, timeout=40).read())
@@ -154,7 +143,9 @@ def call_gemini(req):
             if attempt < 2:
                 time.sleep(10)
                 continue
-            raise urllib.error.HTTPError(req.full_url, 503, "timeout", {}, None) def analyze(news, stats):
+            raise urllib.error.HTTPError(req.full_url, 503, "timeout", {}, None)
+
+def analyze(news, stats):
     lines = "\n".join(f"{i+1}. {t}" for i, (t, _) in enumerate(news))
     codes = ", ".join(ASSETS)
     ctx = ""
