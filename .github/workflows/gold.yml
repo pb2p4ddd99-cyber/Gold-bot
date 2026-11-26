@@ -1,7 +1,7 @@
 name: gold-news
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/15 6-20 * * 1-5"
   workflow_dispatch:
 jobs:
   run:
