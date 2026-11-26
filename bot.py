@@ -139,7 +139,22 @@ def call_gemini(req):
                 continue
             raise
 
-def analyze(news, stats):
+def call_gemini(req):
+    for attempt in range(3):
+        try:
+            return json.loads(urllib.request.urlopen(req, timeout=40).read())
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 503) and attempt < 2:
+                print("Gemini занят, повтор")
+                time.sleep(10 * (attempt + 1))
+                continue
+            raise
+        except (TimeoutError, OSError) as e:
+            print("Gemini не ответил:", e)
+            if attempt < 2:
+                time.sleep(10)
+                continue
+            raise urllib.error.HTTPError(req.full_url, 503, "timeout", {}, None) def analyze(news, stats):
     lines = "\n".join(f"{i+1}. {t}" for i, (t, _) in enumerate(news))
     codes = ", ".join(ASSETS)
     ctx = ""
