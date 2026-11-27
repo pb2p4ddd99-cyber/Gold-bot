@@ -8,9 +8,11 @@ CHAT_ID = os.environ["CHAT_ID"].strip()
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 MODEL = "gemini-flash-latest"
-MIN_CONFIDENCE = 65   # присылать только если уверенность не ниже (в %)
-WINDOW_MIN = 20       # брать новости за последние N минут
+MIN_CONFIDENCE = 60   # срочный сигнал: уверенность не ниже (в %)
+WINDOW_MIN = 20       # срочные сигналы: новости за последние N минут
 HORIZON_H = 4         # горизонт оценки в часах
+DIGEST_HOURS = (7, 12, 18)   # часы по UTC, когда приходит дайджест
+DIGEST_NEWS_H = 6     # дайджест: новости за последние N часов
 
 ASSETS = {
     "XAUUSD": {"name": "Золото", "emoji": "🥇", "yahoo": "GC=F", "pips": False},
@@ -26,8 +28,8 @@ QUERIES = [
     "US dollar index", "Treasury yields", "Middle East oil gold",
 ]
 
-def fetch(query):
-    q = urllib.parse.quote(query + " when:1h")
+def fetch(query, hours=1):
+    q = urllib.parse.quote(query + f" when:{hours}h")
     url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
     with urllib.request.urlopen(url, timeout=30) as r:
         root = ET.fromstring(r.read())
@@ -38,12 +40,12 @@ def fetch(query):
             item.findtext("pubDate", ""),
         )
 
-def collect():
-    since = datetime.now(timezone.utc) - timedelta(minutes=WINDOW_MIN)
+def collect(window_min=WINDOW_MIN, hours=1):
+    since = datetime.now(timezone.utc) - timedelta(minutes=window_min)
     seen, news = set(), []
     for q in QUERIES:
         try:
-            for title, link, pub in fetch(q):
+            for title, link, pub in fetch(q, hours):
                 try:
                     if parsedate_to_datetime(pub) < since:
                         continue
@@ -55,7 +57,7 @@ def collect():
                 news.append((title, link))
         except Exception as e:
             print("Ошибка по теме", q, e)
-    return news[:50]
+    return news[:60]
 
 def ema(values, n):
     k = 2 / (n + 1)
@@ -145,7 +147,7 @@ def call_gemini(req):
                 continue
             raise urllib.error.HTTPError(req.full_url, 503, "timeout", {}, None)
 
-def analyze(news, stats):
+def analyze(news, stats, digest=False):
     lines = "\n".join(f"{i+1}. {t}" for i, (t, _) in enumerate(news))
     codes = ", ".join(ASSETS)
     ctx = ""
@@ -171,6 +173,8 @@ def analyze(news, stats):
         "Если новости и график (тренд, RSI) противоречат друг другу, ставь neutral "
         "или заметно снижай уверенность. Если цена вплотную к максимуму или минимуму "
         "в сторону сигнала, или RSI в крайней зоне, упомяни это в поле against.\n"
+        + ("Это обзорный дайджест: новости за последние несколько часов. Дай оценку "
+           "по каждому активу, даже слабую, и коротко объясни.\n" if digest else "")
         + ("Рыночный контекст:\n" + ctx if ctx else "")
         + "Ответь ТОЛЬКО JSON, где ключи это коды активов:\n"
         '{"XAUUSD": {"bias": "up" | "down" | "neutral", "confidence": число 0-100, '
@@ -263,19 +267,68 @@ def build_message(res, news, stats):
             "не прогноз цены и не совет.")
     return msg
 
+def build_digest(res, news, stats):
+    blocks = []
+    for code, info in ASSETS.items():
+        a = res.get(code) or {}
+        bias = a.get("bias", "neutral")
+        try:
+            conf = int(a.get("confidence", 0))
+        except Exception:
+            conf = 0
+        print(code, bias, conf)
+        if bias == "up":
+            head = f"⬆️ Вверх • {conf}%"
+        elif bias == "down":
+            head = f"⬇️ Вниз • {conf}%"
+        else:
+            head = f"⚪ Нейтрально • {conf}%"
+        b = f"{info['emoji']} {info['name']} ({code})\n{head}"
+        reasons = a.get("reasons", [])[:2]
+        if reasons:
+            b += "\n" + "\n".join(f"• {r}" for r in reasons)
+        if a.get("against"):
+            b += f"\n⚠️ Против: {a['against']}"
+        s = stats.get(code)
+        if s:
+            b += (f"\n📈 Тренд {s['trend']} • RSI {s['rsi']:.0f}"
+                  f"\n   Сопротивление {fmt_price(s['high'])} "
+                  f"({pct_str((s['high']/s['price']-1)*100)}) • "
+                  f"поддержка {fmt_price(s['low'])} "
+                  f"({pct_str((s['low']/s['price']-1)*100)})")
+            b += f"\nТипичный ход за {HORIZON_H} ч: {fmt_move(info, s)}"
+        for i in a.get("key_indices", [])[:1]:
+            if isinstance(i, int) and 1 <= i <= len(news):
+                t, l = news[i - 1]
+                b += f"\n🔗 {t}\n{l}"
+        blocks.append(b)
+    return ("📋 Дайджест рынков\n\n" + "\n\n".join(blocks)
+            + f"\n\nОценка новостей на ближайшие {HORIZON_H} ч, "
+            "не прогноз цены и не совет.")
+
 def main():
-    news = collect()
+    now = datetime.now(timezone.utc)
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    digest = manual or (now.hour in DIGEST_HOURS and now.minute < 15)
+    print("Режим:", "дайджест" if digest else "срочные сигналы")
+    if digest:
+        news = collect(DIGEST_NEWS_H * 60, DIGEST_NEWS_H)
+    else:
+        news = collect()
     if not news:
         print("Новых новостей нет")
         return
     stats = {code: market_stats(info["yahoo"]) for code, info in ASSETS.items()}
     try:
-        res = analyze(news, stats)
+        res = analyze(news, stats, digest)
     except urllib.error.HTTPError as e:
         if e.code in (429, 500, 503):
             print("Gemini временно недоступен, пропускаю этот запуск:", e.code)
             return
         raise
+    if digest:
+        send(build_digest(res, news, stats))
+        return
     msg = build_message(res, news, stats)
     if not msg:
         print("Сильных сигналов нет, сообщение не отправляю")
