@@ -19,6 +19,10 @@ MAX_SIGNAL_AGE_MIN = 12 # не отправлять сигнал старше N 
 TZ_OFFSET = 4           # часовой пояс для времени в сообщении (Тбилиси = +4)
 STATE_FILE = "state.json"
 WINDOW = 240            # сколько последних свечей использовать для анализа
+STRICT_ONLY = True      # присылать только «чистые» сетапы (как лестница на графике)
+LADDER_N = 3            # «лестница»: столько последних максимумов и минимумов подряд в сторону тренда
+RETRACE_MAX = 0.6       # коррекция не больше 60% предыдущего движения
+CLEAN_MIN_SCORE = 60    # и качество сетапа не ниже этого (0-100)
 # -----------------------------------------
 
 def fetch_bars(symbol, now):
@@ -195,7 +199,13 @@ def detect(bars):
                     sl = c + risk
                     score, parts = score_setup("SELL", bars, atr, e20, e50,
                                                pull_high - level, risk, level, c, closes)
-                    return {"dir": "SELL", "entry": c, "sl": sl,
+                    ladder_ok = (len(lows) >= LADDER_N and len(highs) >= LADDER_N
+                                 and all(lows[-k][1] < lows[-k - 1][1] for k in range(1, LADDER_N))
+                                 and all(highs[-k][1] < highs[-k - 1][1] for k in range(1, LADDER_N)))
+                    leg = (prev_highs[-1] - level) if prev_highs else 0
+                    retrace_ok = leg > 0 and (pull_high - level) / leg <= RETRACE_MAX
+                    clean = ladder_ok and retrace_ok and score >= CLEAN_MIN_SCORE
+                    return {"dir": "SELL", "clean": clean, "entry": c, "sl": sl,
                             "tps": [c - r * risk for r in TP_R], "risk": risk,
                             "level": level, "atr": atr, "t": bars[last]["t"],
                             "key": f"SELL:{bars[i]['t']}", "score": score, "parts": parts}
@@ -216,7 +226,13 @@ def detect(bars):
                     sl = c - risk
                     score, parts = score_setup("BUY", bars, atr, e20, e50,
                                                level - pull_low, risk, level, c, closes)
-                    return {"dir": "BUY", "entry": c, "sl": sl,
+                    ladder_ok = (len(lows) >= LADDER_N and len(highs) >= LADDER_N
+                                 and all(highs[-k][1] > highs[-k - 1][1] for k in range(1, LADDER_N))
+                                 and all(lows[-k][1] > lows[-k - 1][1] for k in range(1, LADDER_N)))
+                    leg = (level - prev_lows[-1]) if prev_lows else 0
+                    retrace_ok = leg > 0 and (level - pull_low) / leg <= RETRACE_MAX
+                    clean = ladder_ok and retrace_ok and score >= CLEAN_MIN_SCORE
+                    return {"dir": "BUY", "clean": clean, "entry": c, "sl": sl,
                             "tps": [c + r * risk for r in TP_R], "risk": risk,
                             "level": level, "atr": atr, "t": bars[last]["t"],
                             "key": f"BUY:{bars[i]['t']}", "score": score, "parts": parts}
@@ -249,7 +265,8 @@ def format_signal(sig, src):
         f"TP2: {fp(t[1])}\n"
         f"TP3: {fp(t[2])}\n"
         f"Таймфрейм: M5\n"
-        f"Качество сетапа: {sig['score']}/100 ({score_label(sig['score'])})\n\n"
+        f"Качество сетапа: {sig['score']}/100 ({score_label(sig['score'])})\n"
+        f"Тип: " + ("✅ чистая лестница тренда" if sig.get("clean") else "обычный сетап, есть сомнения") + "\n\n"
         f"Пробит {lvl} {fp(sig['level'])} (свеча {local_time(sig['t'] + 300)}, Тбилиси)\n"
         f"Риск: {fp(sig['risk'])} $ (≈ {str(round(sig['risk'] / sig['atr'], 1)).replace('.', ',')} ATR)\n"
         f"Оценка: " + " • ".join(f"{k} {round(v)}/{m}" for k, (v, m) in sig["parts"].items()) + "\n"
@@ -304,6 +321,9 @@ def main():
     sig = detect(bars)
     if not sig:
         print("Сигнала нет")
+        return
+    if STRICT_ONLY and not sig["clean"]:
+        print("Сетап не «чистый», пропускаю:", sig["key"])
         return
     state = load_state()
     if sig["key"] in state["sent"]:
