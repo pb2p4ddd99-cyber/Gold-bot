@@ -4,140 +4,56 @@ from datetime import datetime, timezone, timedelta
 TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
 
-# ---------- Настройки стратегии ----------
-SYMBOLS = ["XAUUSD=X", "GC=F"]  # источники цен по порядку (спот, потом фьючерс)
-SWING_N = 3             # свеч с каждой стороны для Swing High / Swing Low
-MAX_SWING_AGE = 72      # уровень не старше N свечей M5 (72 = 6 часов)
-MIN_PULLBACK_ATR = 0.5  # коррекция не меньше N * ATR
-MAX_PULLBACK_ATR = 3.0  # и не больше N * ATR («небольшая коррекция»)
-BREAK_BUFFER_ATR = 0.1  # пробой: закрытие за уровнем минимум на N * ATR
-SL_BUFFER_ATR = 0.2     # запас стопа за экстремум коррекции, в долях ATR
-MIN_RISK_ATR = 0.8      # минимальный размер стопа, в долях ATR
-MAX_RISK_ATR = 4.5      # если стоп больше, сигнал пропускается
-TP_R = (1, 2, 3)        # TP1, TP2, TP3 в множителях риска (R)
-MAX_SIGNAL_AGE_MIN = 12 # не отправлять сигнал старше N минут
-TZ_OFFSET = 4           # часовой пояс для времени в сообщении (Тбилиси = +4)
-STATE_FILE = "state.json"
-WINDOW = 240            # сколько последних свечей использовать для анализа
-STRICT_ONLY = True      # присылать только «чистые» сетапы (как лестница на графике)
-LADDER_N = 3            # «лестница»: столько последних максимумов и минимумов подряд в сторону тренда
-RETRACE_MAX = 0.6       # коррекция не больше 60% предыдущего движения
-CLEAN_MIN_SCORE = 60    # и качество сетапа не ниже этого (0-100)
-# -----------------------------------------
+# ---------- Инструменты ----------
+INSTRUMENTS = {
+    "XAUUSD": {"title": "GOLD | ЗОЛОТО | XAUUSD", "yahoo": ["XAUUSD=X", "GC=F"], "spread": 0.30},
+    "BTCUSD": {"title": "BITCOIN | БИТКОИН | BTCUSD", "yahoo": ["BTC-USD"], "spread": 15.0},
+}
 
-def fetch_bars(symbol, now):
+# ---------- Правила стратегии (только цена, без индикаторов) ----------
+SWING_N = 3              # свеч с каждой стороны для Swing High / Swing Low
+PULLBACK_MIN = 0.2       # откат не меньше 20% предыдущего движения
+PULLBACK_MAX = 0.6       # и не больше 60% («небольшая коррекция»)
+ZONE = 0.1               # «дошла до уровня»: в пределах 10% от размера отката
+SL_BUFFER = 0.1          # запас стопа за экстремум отката: 10% от размера отката
+TP_R = (0.5, 1.0, 1.5)   # TP1, TP2, TP3 в долях размера стопа (как в твоём образце)
+MAX_SWING_AGE = 72       # уровень не старше N свечей M5 (72 = 6 часов)
+MAX_SIGNAL_AGE_MIN = 15  # не отправлять сигнал старше N минут
+TZ_OFFSET = 4            # часовой пояс для времени в разборе (Тбилиси = +4)
+STATE_FILE = "state.json"
+WINDOW = 240             # сколько последних свечей использовать
+SCAN_HOURS = 12          # разбор: сколько часов назад искать сетапы
+# -------------------------------------------------------------
+
+def fetch_bars(symbol, now, rng="2d", closed_only=False, fresh=True):
     url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           + urllib.parse.quote(symbol) + "?interval=5m&range=2d")
+           + urllib.parse.quote(symbol) + f"?interval=5m&range={rng}")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    d = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    d = json.loads(urllib.request.urlopen(req, timeout=60).read())
     r = d["chart"]["result"][0]
     q = r["indicators"]["quote"][0]
     bars = []
     for t, o, h, l, c in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"]):
         if None in (o, h, l, c):
             continue
-        if t + 300 > now:          # свеча ещё не закрылась
+        if closed_only and t + 300 > now:
             continue
         bars.append({"t": t, "o": o, "h": h, "l": l, "c": c})
-    if len(bars) < 120 or bars[-1]["t"] < now - 20 * 60:
-        return None                # мало данных или рынок закрыт
+    if len(bars) < 120:
+        return None
+    if fresh and bars[-1]["t"] < now - 20 * 60:
+        return None                # рынок закрыт или данные устарели
     return bars
 
-def get_bars(now):
-    for sym in SYMBOLS:
+def get_bars(cfg, now, rng="2d", closed_only=False, fresh=True):
+    for sym in cfg["yahoo"]:
         try:
-            bars = fetch_bars(sym, now)
+            bars = fetch_bars(sym, now, rng, closed_only, fresh)
             if bars:
                 return sym, bars
         except Exception as e:
             print("Нет данных", sym, e)
     return None, None
-
-def ema_series(values, n):
-    k = 2 / (n + 1)
-    out, e = [], values[0]
-    for v in values:
-        e = v * k + e * (1 - k)
-        out.append(e)
-    return out
-
-def atr_last(bars, n=14):
-    trs = []
-    for i in range(1, len(bars)):
-        h, l, pc = bars[i]["h"], bars[i]["l"], bars[i - 1]["c"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    a = sum(trs[:n]) / n
-    for tr in trs[n:]:
-        a = (a * (n - 1) + tr) / n
-    return a
-
-def rsi(closes, n=14):
-    gains = losses = 0.0
-    for i in range(1, n + 1):
-        d = closes[i] - closes[i - 1]
-        gains += max(d, 0)
-        losses += max(-d, 0)
-    ag, al = gains / n, losses / n
-    for i in range(n + 1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        ag = (ag * (n - 1) + max(d, 0)) / n
-        al = (al * (n - 1) + max(-d, 0)) / n
-    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-
-def clamp01(x):
-    return max(0.0, min(1.0, x))
-
-def score_setup(direction, bars, atr, e20, e50, pull, risk, level, entry, closes):
-    """Оценка качества сетапа 0-100. Это эвристика, а не вероятность прибыли."""
-    last = bars[-1]
-    sell = direction == "SELL"
-    # тренд (25): расстояние между EMA20 и EMA50 в ATR
-    s_trend = 25 * clamp01(abs(e20 - e50) / atr / 1.5)
-    # коррекция (20): лучше всего 0.8-2.0 ATR
-    p = pull / atr
-    if p < 0.8:
-        s_pull = 20 * clamp01((p - MIN_PULLBACK_ATR) / (0.8 - MIN_PULLBACK_ATR))
-    elif p <= 2.0:
-        s_pull = 20.0
-    else:
-        s_pull = 20 * clamp01((MAX_PULLBACK_ATR - p) / (MAX_PULLBACK_ATR - 2.0))
-    # пробой (20): насколько далеко закрытие за уровнем и насколько сильная свеча
-    dist = ((level - entry) if sell else (entry - level)) / atr
-    rng = last["h"] - last["l"]
-    body = abs(last["c"] - last["o"]) / rng if rng > 0 else 0
-    if (sell and last["c"] > last["o"]) or ((not sell) and last["c"] < last["o"]):
-        body = 0
-    s_break = 10 * clamp01(dist / 0.5) + 10 * clamp01(body / 0.7)
-    # размер стопа (15): лучше всего 1.0-2.5 ATR
-    r = risk / atr
-    if r < 1.0:
-        s_risk = 15 * clamp01((r - MIN_RISK_ATR) / (1.0 - MIN_RISK_ATR))
-    elif r <= 2.5:
-        s_risk = 15.0
-    else:
-        s_risk = 15 * clamp01((MAX_RISK_ATR - r) / (MAX_RISK_ATR - 2.5))
-    # сессия (10): активные часы золота по UTC
-    h = datetime.fromtimestamp(last["t"] + 300, timezone.utc).hour
-    s_sess = 10.0 if 7 <= h < 17 else (5.0 if (6 <= h < 7 or 17 <= h < 20) else 0.0)
-    # RSI (10): импульс не должен быть исчерпан
-    x = rsi(closes) if sell else 100 - rsi(closes)
-    if x < 20:
-        s_rsi = 0.0
-    elif x < 30:
-        s_rsi = 5.0
-    elif x <= 55:
-        s_rsi = 10.0
-    elif x <= 65:
-        s_rsi = 5.0
-    else:
-        s_rsi = 0.0
-    parts = {"тренд": (s_trend, 25), "коррекция": (s_pull, 20), "пробой": (s_break, 20),
-             "стоп": (s_risk, 15), "сессия": (s_sess, 10), "RSI": (s_rsi, 10)}
-    total = int(round(sum(v for v, _ in parts.values())))
-    return total, parts
-
-def score_label(score):
-    return "высокое" if score >= 70 else ("среднее" if score >= 50 else "низкое")
 
 def swings(bars, n):
     highs, lows = [], []
@@ -153,140 +69,177 @@ def swings(bars, n):
             lows.append((i, l))
     return highs, lows
 
-def trend_of(bars):
-    closes = [b["c"] for b in bars]
-    e20, e50 = ema_series(closes, 20), ema_series(closes, 50)
+def pf(x):
+    return f"{x:.2f}"
+
+def check(bars, highs, lows, direction):
+    """Проверка сетапа. Возвращает (сигнал или None, список (ok, текст) для разбора)."""
     last = len(bars) - 1
-    if e20[last] < e50[last] and e50[last] < e50[last - 8]:
-        return "вниз"
-    if e20[last] > e50[last] and e50[last] > e50[last - 8]:
-        return "вверх"
-    return "флэт"
+    sell = direction == "SELL"
+    pts, opp = (lows, highs) if sell else (highs, lows)
+    nm = "Swing Low" if sell else "Swing High"
+    log = []
+    if len(pts) < 2:
+        return None, [(False, "мало данных: нет двух уровней")]
+    i, level = pts[-1]
+    prev_level = pts[-2][1]
+    trend_ok = level < prev_level if sell else level > prev_level
+    if trend_ok:
+        log.append((True, f"Тренд {'вниз' if sell else 'вверх'}: {nm} {pf(level)} "
+                          f"{'ниже' if sell else 'выше'} предыдущего {pf(prev_level)}"))
+    else:
+        log.append((False, f"Нет тренда {'вниз' if sell else 'вверх'}: {nm} {pf(level)} "
+                           f"не {'ниже' if sell else 'выше'} предыдущего {pf(prev_level)}"))
+        return None, log
+    age = last - i
+    if age > MAX_SWING_AGE:
+        log.append((False, f"Уровень слишком старый ({age} свечей, допустимо {MAX_SWING_AGE})"))
+        return None, log
+    before = [p for (j, p) in opp if j < i]
+    if not before:
+        log.append((False, "Нет предыдущего движения для оценки отката"))
+        return None, log
+    ref = before[-1]
+    leg = (ref - level) if sell else (level - ref)
+    if leg <= 0:
+        log.append((False, "Предыдущее движение не определено"))
+        return None, log
+    extreme, f = None, None
+    for j in range(i + 1, last + 1):
+        b = bars[j]
+        if extreme is not None:
+            pull = (extreme - level) if sell else (level - extreme)
+            tol = ZONE * pull
+            if pull > PULLBACK_MAX * leg:
+                log.append((False, f"Откат слишком большой: {round(pull / leg * 100)}% предыдущего хода "
+                                   f"(допустимо до {round(PULLBACK_MAX * 100)}%)"))
+                return None, log
+            if pull >= PULLBACK_MIN * leg:
+                touched = b["l"] <= level + tol if sell else b["h"] >= level - tol
+                if touched:
+                    f = j
+                    break
+            if (b["l"] < level - tol) if sell else (b["h"] > level + tol):
+                log.append((False, "Цена ушла за уровень без нормального отката"))
+                return None, log
+        if extreme is None:
+            extreme = b["h"] if sell else b["l"]
+        else:
+            extreme = max(extreme, b["h"]) if sell else min(extreme, b["l"])
+    if extreme is None:
+        log.append((False, "После уровня ещё нет свечей"))
+        return None, log
+    pull = (extreme - level) if sell else (level - extreme)
+    if f is None:
+        c = bars[last]["c"]
+        gap = (c - level) if sell else (level - c)
+        if pull < PULLBACK_MIN * leg:
+            log.append((False, f"Откат мал: {round(pull / leg * 100)}% предыдущего хода "
+                               f"(нужно от {round(PULLBACK_MIN * 100)}%)"))
+        else:
+            log.append((True, f"Откат {round(pull / leg * 100)}% предыдущего хода (допустимо "
+                              f"{round(PULLBACK_MIN * 100)}-{round(PULLBACK_MAX * 100)}%)"))
+            log.append((False, f"Цена ещё не дошла до уровня {pf(level)}: сейчас {pf(c)}, "
+                               f"до уровня {pf(abs(gap))}"))
+        return None, log
+    log.append((True, f"Откат {round(pull / leg * 100)}% предыдущего хода"))
+    back = last - f
+    if back > 1:
+        log.append((False, f"Цена дошла до уровня {back} свечей назад, сигнал уже не свежий"))
+        return None, log
+    sl = extreme + SL_BUFFER * pull if sell else extreme - SL_BUFFER * pull
+    risk = abs(sl - level)
+    tps = [level - k * risk for k in TP_R] if sell else [level + k * risk for k in TP_R]
+    c = bars[last]["c"]
+    if (c <= tps[0]) if sell else (c >= tps[0]):
+        log.append((False, f"Цена уже ушла дальше TP1 (сейчас {pf(c)})"))
+        return None, log
+    log.append((True, f"Цена дошла до уровня {pf(level)}: сигнал"))
+    sig = {"dir": direction, "entry": level, "sl": sl, "tps": tps, "risk": risk,
+           "level": level, "t": bars[f]["t"], "back": back,
+           "key": f"{direction}:{bars[i]['t']}"}
+    return sig, log
 
 def detect(bars):
-    """Возвращает сигнал или None. Работает только по закрытым свечам."""
     bars = bars[-WINDOW:]
-    last = len(bars) - 1
-    if last < 60:
+    if len(bars) < 40:
         return None
-    closes = [b["c"] for b in bars]
-    e20s, e50s = ema_series(closes, 20), ema_series(closes, 50)
-    e20, e50 = e20s[last], e50s[last]
-    if e20 < e50 and e50 < e50s[last - 8]:
-        trend = "вниз"
-    elif e20 > e50 and e50 > e50s[last - 8]:
-        trend = "вверх"
-    else:
-        trend = "флэт"
-    atr = atr_last(bars)
     highs, lows = swings(bars, SWING_N)
-    c = bars[last]["c"]
-    buf = BREAK_BUFFER_ATR * atr
-
-    if trend == "вниз" and lows:
-        i, level = lows[-1]
-        mid = bars[i + 1:last]
-        if mid and last - i <= MAX_SWING_AGE:
-            not_broken = all(b["c"] >= level - buf for b in mid)
-            pull_high = max(b["h"] for b in mid)
-            prev_highs = [p for (j, p) in highs if j < i]
-            structure_ok = (not prev_highs) or pull_high < prev_highs[-1]
-            if (not_broken and c < level - buf and structure_ok
-                    and MIN_PULLBACK_ATR * atr <= pull_high - level <= MAX_PULLBACK_ATR * atr):
-                sl = pull_high + SL_BUFFER_ATR * atr
-                risk = max(sl - c, MIN_RISK_ATR * atr)
-                if risk <= MAX_RISK_ATR * atr:
-                    sl = c + risk
-                    score, parts = score_setup("SELL", bars, atr, e20, e50,
-                                               pull_high - level, risk, level, c, closes)
-                    ladder_ok = (len(lows) >= LADDER_N and len(highs) >= LADDER_N
-                                 and all(lows[-k][1] < lows[-k - 1][1] for k in range(1, LADDER_N))
-                                 and all(highs[-k][1] < highs[-k - 1][1] for k in range(1, LADDER_N)))
-                    leg = (prev_highs[-1] - level) if prev_highs else 0
-                    retrace_ok = leg > 0 and (pull_high - level) / leg <= RETRACE_MAX
-                    clean = ladder_ok and retrace_ok and score >= CLEAN_MIN_SCORE
-                    return {"dir": "SELL", "clean": clean, "entry": c, "sl": sl,
-                            "tps": [c - r * risk for r in TP_R], "risk": risk,
-                            "level": level, "atr": atr, "t": bars[last]["t"],
-                            "key": f"SELL:{bars[i]['t']}", "score": score, "parts": parts}
-
-    if trend == "вверх" and highs:
-        i, level = highs[-1]
-        mid = bars[i + 1:last]
-        if mid and last - i <= MAX_SWING_AGE:
-            not_broken = all(b["c"] <= level + buf for b in mid)
-            pull_low = min(b["l"] for b in mid)
-            prev_lows = [p for (j, p) in lows if j < i]
-            structure_ok = (not prev_lows) or pull_low > prev_lows[-1]
-            if (not_broken and c > level + buf and structure_ok
-                    and MIN_PULLBACK_ATR * atr <= level - pull_low <= MAX_PULLBACK_ATR * atr):
-                sl = pull_low - SL_BUFFER_ATR * atr
-                risk = max(c - sl, MIN_RISK_ATR * atr)
-                if risk <= MAX_RISK_ATR * atr:
-                    sl = c - risk
-                    score, parts = score_setup("BUY", bars, atr, e20, e50,
-                                               level - pull_low, risk, level, c, closes)
-                    ladder_ok = (len(lows) >= LADDER_N and len(highs) >= LADDER_N
-                                 and all(highs[-k][1] > highs[-k - 1][1] for k in range(1, LADDER_N))
-                                 and all(lows[-k][1] > lows[-k - 1][1] for k in range(1, LADDER_N)))
-                    leg = (level - prev_lows[-1]) if prev_lows else 0
-                    retrace_ok = leg > 0 and (level - pull_low) / leg <= RETRACE_MAX
-                    clean = ladder_ok and retrace_ok and score >= CLEAN_MIN_SCORE
-                    return {"dir": "BUY", "clean": clean, "entry": c, "sl": sl,
-                            "tps": [c + r * risk for r in TP_R], "risk": risk,
-                            "level": level, "atr": atr, "t": bars[last]["t"],
-                            "key": f"BUY:{bars[i]['t']}", "score": score, "parts": parts}
+    for d in ("SELL", "BUY"):
+        sig, _ = check(bars, highs, lows, d)
+        if sig:
+            return sig
     return None
 
-def fp(x):
-    return f"{x:,.2f}".replace(",", " ").replace(".", ",")
-
-def local_time(t):
-    dt = datetime.fromtimestamp(t, timezone.utc) + timedelta(hours=TZ_OFFSET)
-    return dt.strftime("%H:%M")
-
-def src_note(src):
-    if src == "XAUUSD=X":
-        return "Источник цен: XAUUSD=X (у брокера цена может чуть отличаться)"
-    return ("Источник цен: фьючерс GC=F, он отличается от спота у брокера. "
-            "Ориентируйся на расстояния до SL и TP, а не на абсолютные цифры")
-
-def format_signal(sig, src):
-    buy = sig["dir"] == "BUY"
-    icon = "📈" if buy else "📉"
-    lvl = "Swing High" if buy else "Swing Low"
+def format_signal(cfg, sig):
+    word = "ЛОНГ" if sig["dir"] == "BUY" else "ШОРТ"
     t = sig["tps"]
-    return (
-        f"🥇 XAUUSD • M5\n"
-        f"{icon} {sig['dir']} — Trend Continuation\n\n"
-        f"Цена входа: {fp(sig['entry'])}\n"
-        f"Stop Loss: {fp(sig['sl'])}\n"
-        f"TP1: {fp(t[0])}\n"
-        f"TP2: {fp(t[1])}\n"
-        f"TP3: {fp(t[2])}\n"
-        f"Таймфрейм: M5\n"
-        f"Качество сетапа: {sig['score']}/100 ({score_label(sig['score'])})\n"
-        f"Тип: " + ("✅ чистая лестница тренда" if sig.get("clean") else "обычный сетап, есть сомнения") + "\n\n"
-        f"Пробит {lvl} {fp(sig['level'])} (свеча {local_time(sig['t'] + 300)}, Тбилиси)\n"
-        f"Риск: {fp(sig['risk'])} $ (≈ {str(round(sig['risk'] / sig['atr'], 1)).replace('.', ',')} ATR)\n"
-        f"Оценка: " + " • ".join(f"{k} {round(v)}/{m}" for k, (v, m) in sig["parts"].items()) + "\n"
-        f"Это эвристика, а не вероятность прибыли.\n"
-        f"{src_note(src)}\n\n"
-        f"Бот только анализирует рынок и не открывает сделки. "
-        f"Это не торговый совет: решение и риск на тебе."
-    )
+    return (f"{word}\n\n{cfg['title']}\n\nЗона входа: {pf(sig['entry'])}\n\n"
+            f"Цели:\n→ TP1: {pf(t[0])}\n→ TP2: {pf(t[1])}\n→ TP3: {pf(t[2])}\n\n"
+            f"Стоп: {pf(sig['sl'])}")
 
-def format_status(src, bars):
-    highs, lows = swings(bars, SWING_N)
-    hi = fp(highs[-1][1]) if highs else "нет"
-    lo = fp(lows[-1][1]) if lows else "нет"
-    return (
-        f"🔧 Проверка M5 (ручной запуск)\n"
-        f"Источник: {src}, последняя свеча {local_time(bars[-1]['t'] + 300)} (Тбилиси)\n"
-        f"Цена: {fp(bars[-1]['c'])} • ATR(14): {fp(atr_last(bars))}\n"
-        f"Тренд: {trend_of(bars)}\n"
-        f"Последний Swing High: {hi} • Swing Low: {lo}"
-    )
+def fmt_dt(t):
+    dt = datetime.fromtimestamp(t, timezone.utc) + timedelta(hours=TZ_OFFSET)
+    return dt.strftime("%d.%m %H:%M")
+
+def parse_at(text, now):
+    """'ЧЧ:ММ' или 'ДД.ММ ЧЧ:ММ' по времени Тбилиси -> секунды UTC, либо None."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        local_now = datetime.fromtimestamp(now, timezone.utc) + timedelta(hours=TZ_OFFSET)
+        if "." in text:
+            d, hm = text.split()
+            day, mon = d.split(".")
+            hh, mm = hm.split(":")
+            dt = local_now.replace(month=int(mon), day=int(day), hour=int(hh), minute=int(mm),
+                                   second=0, microsecond=0)
+        else:
+            hh, mm = text.split(":")
+            dt = local_now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            if dt > local_now:
+                dt -= timedelta(days=1)
+        return dt.timestamp() - TZ_OFFSET * 3600
+    except Exception:
+        return None
+
+def scan_setups(bars, hours=SCAN_HOURS):
+    seen, out = set(), []
+    n = len(bars)
+    for k in range(max(60, n - hours * 12), n):
+        sig = detect(bars[:k + 1])
+        if sig and sig["key"] not in seen:
+            seen.add(sig["key"])
+            out.append((bars[k]["t"], sig))
+    return out
+
+def format_status(name, cfg, src, bars):
+    highs, lows = swings(bars[-WINDOW:], SWING_N)
+    hi = pf(highs[-1][1]) if highs else "нет"
+    lo = pf(lows[-1][1]) if lows else "нет"
+    return (f"🔧 Проверка M5 • {name} (ручной запуск)\n"
+            f"Источник: {src}, последняя свеча {fmt_dt(bars[-1]['t'])} (Тбилиси)\n"
+            f"Цена: {pf(bars[-1]['c'])}\n"
+            f"Последний Swing High: {hi} • Swing Low: {lo}")
+
+def format_explain(name, bars):
+    bw = bars[-WINDOW:]
+    highs, lows = swings(bw, SWING_N)
+    lines = [f"🔍 Разбор M5 • {name} (до {fmt_dt(bars[-1]['t'])}, Тбилиси)", "",
+             f"Сетапы за последние {SCAN_HOURS} ч:"]
+    found = scan_setups(bars)
+    if not found:
+        lines.append("• сетапов не было")
+    for t, sig in found:
+        lines.append(f"• {fmt_dt(t)} {'ШОРТ' if sig['dir'] == 'SELL' else 'ЛОНГ'}: цена дошла до уровня {pf(sig['level'])}")
+    lines += ["", "Сейчас:"]
+    for d in ("SELL", "BUY"):
+        _, log = check(bw, highs, lows, d)
+        lines.append("ШОРТ:" if d == "SELL" else "ЛОНГ:")
+        for ok, text in log:
+            lines.append(("✅ " if ok else "❌ ") + text)
+    return "\n".join(lines)
 
 def send(text):
     data = urllib.parse.urlencode(
@@ -307,36 +260,60 @@ def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f)
 
+def handle(name, cfg, now, manual, at_text, target):
+    src, bars = get_bars(cfg, now, "5d" if at_text else "2d", closed_only=bool(target))
+    if not bars:
+        print(name, ": нет свежих данных (рынок закрыт или источник недоступен)")
+        if manual:
+            send(f"🔧 {name}: свежих данных нет (рынок закрыт или источник недоступен).")
+        return
+    if target:
+        bars = [b for b in bars if b["t"] + 300 <= target]
+        if len(bars) < 120:
+            send(f"🔧 {name}: на это время данных не хватает (Yahoo отдаёт M5 за последние дни).")
+            return
+    if manual:
+        send(format_status(name, cfg, src, bars))
+        send(format_explain(name, bars))
+        if target:
+            return          # разбор прошлого момента: сигналы не шлём
+    sig = detect(bars)
+    if not sig:
+        print(name, ": сигнала нет")
+        return
+    key = f"{name}:{sig['key']}"
+    state = load_state()
+    if key in state["sent"]:
+        print(name, ": этот сигнал уже отправлялся:", key)
+        return
+    age = (now - sig["t"]) / 60
+    if age > MAX_SIGNAL_AGE_MIN:
+        print(f"{name}: сигнал устарел ({age:.0f} мин), не отправляю")
+    else:
+        send(format_signal(cfg, sig))
+        print(name, ": сигнал отправлен:", key)
+    state["sent"] = (state["sent"] + [key])[-100:]
+    save_state(state)
+
 def main():
     now = time.time()
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    src, bars = get_bars(now)
-    if not bars:
-        print("Нет свежих данных (рынок закрыт или источник недоступен)")
-        if manual:
-            send("🔧 Проверка M5: свежих данных нет (рынок закрыт или источник недоступен).")
-        return
-    if manual:
-        send(format_status(src, bars))
-    sig = detect(bars)
-    if not sig:
-        print("Сигнала нет")
-        return
-    if STRICT_ONLY and not sig["clean"]:
-        print("Сетап не «чистый», пропускаю:", sig["key"])
-        return
-    state = load_state()
-    if sig["key"] in state["sent"]:
-        print("Этот сигнал уже отправлялся:", sig["key"])
-        return
-    age = (now - (sig["t"] + 300)) / 60
-    if age > MAX_SIGNAL_AGE_MIN:
-        print(f"Сигнал устарел ({age:.0f} мин), не отправляю")
-    else:
-        send(format_signal(sig, src))
-        print("Сигнал отправлен:", sig["key"])
-    state["sent"] = (state["sent"] + [sig["key"]])[-50:]
-    save_state(state)
+    at_text = os.environ.get("CHECK_AT", "").strip() if manual else ""
+    target = None
+    if at_text:
+        target = parse_at(at_text, now)
+        if target is None:
+            send("🔧 Не понял время. Пиши так: 17:58 или 30.11 17:58 (время Тбилиси).")
+            return
+    errors = []
+    for name, cfg in INSTRUMENTS.items():
+        try:
+            handle(name, cfg, now, manual, at_text, target)
+        except Exception as e:
+            print("Ошибка", name, e)
+            errors.append(name)
+    if errors:
+        raise SystemExit("Ошибки по инструментам: " + ", ".join(errors))
 
 if __name__ == "__main__":
     main()
