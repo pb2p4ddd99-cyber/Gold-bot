@@ -1,90 +1,35 @@
-import os
-import json
-import time
-import threading
-import urllib.request
-import urllib.parse
-import urllib.error
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os, json, time, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timezone, timedelta
 
 TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT_ID = os.environ["CHAT_ID"].strip()
-GOLD_USE_PAXG = os.environ.get("GOLD_USE_PAXG", "0").strip() == "1"
-MIN_SIGNAL_SCORE = int(os.environ.get("MIN_SIGNAL_SCORE", "0"))
-TV_WEBHOOK_SECRET = os.environ.get("TV_WEBHOOK_SECRET", "").strip()
-WEBHOOK_PORT = int(os.environ.get("WEBHOOK_PORT") or os.environ.get("PORT") or "0")
 
+# ---------- Инструменты ----------
 INSTRUMENTS = {
-    "XAUUSD": {
-        "title": "GOLD | ЗОЛОТО | XAUUSD",
-        "source": "bybit_paxg" if GOLD_USE_PAXG else "yahoo",
-        "bybit_symbol": "PAXGUSDT",
-        "yahoo": ["XAUUSD=X", "GC=F"],
-        "spread": 0.30,
-    },
-    "BTCUSD": {
-        "title": "BITCOIN | БИТКОИН | BTCUSD",
-        "source": "bybit",
-        "bybit_symbol": "BTCUSDT",
-        "yahoo": ["BTC-USD"],
-        "spread": 15.0,
-    },
+    "XAUUSD": {"title": "GOLD | ЗОЛОТО | XAUUSD", "yahoo": ["XAUUSD=X", "GC=F"], "spread": 0.30},
+    "BTCUSD": {"title": "BITCOIN | БИТКОИН | BTCUSD", "yahoo": ["BTC-USD"], "spread": 15.0},
 }
 
-SWING_N = 3
-PULLBACK_MIN = 0.2
-PULLBACK_MAX = 0.6
-ZONE = 0.1
-SL_BUFFER = 0.1
-TP_R = (0.5, 1.0, 1.5)
-MAX_SWING_AGE = 72
-MAX_SIGNAL_AGE_MIN = 15
-TZ_OFFSET = 4
+# ---------- Правила стратегии (только цена, без индикаторов) ----------
+SWING_N = 3              # свеч с каждой стороны для Swing High / Swing Low
+PULLBACK_MIN = 0.2       # откат не меньше 20% предыдущего движения
+PULLBACK_MAX = 0.6       # и не больше 60% («небольшая коррекция»)
+ZONE = 0.1               # «дошла до уровня»: в пределах 10% от размера отката
+SL_BUFFER = 0.1          # запас стопа за экстремум отката: 10% от размера отката
+TP_R = (0.5, 1.0, 1.5)   # TP1, TP2, TP3 в долях размера стопа (как в твоём образце)
+MAX_SWING_AGE = 72       # уровень не старше N свечей M5 (72 = 6 часов)
+MAX_SIGNAL_AGE_MIN = 15  # не отправлять сигнал старше N минут
+TZ_OFFSET = 4            # часовой пояс для времени в разборе (Тбилиси = +4)
 STATE_FILE = "state.json"
-WINDOW = 240
-SCAN_HOURS = 12
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "0"))
+WINDOW = 240             # сколько последних свечей использовать
+SCAN_HOURS = 12          # разбор: сколько часов назад искать сетапы
+# -------------------------------------------------------------
 
-STATE_LOCK = threading.Lock()
-
-
-def http_get_json(url, timeout=20):
+def fetch_bars(symbol, now, rng="2d", closed_only=False, fresh=True):
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           + urllib.parse.quote(symbol) + f"?interval=5m&range={rng}")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def fetch_bybit_bars(symbol, now, limit=350, closed_only=False, fresh=True):
-    url = (
-        "https://api.bybit.com/v5/market/kline"
-        f"?category=linear&symbol={urllib.parse.quote(symbol)}&interval=5&limit={limit}"
-    )
-    d = http_get_json(url, timeout=15)
-    if d.get("retCode") != 0:
-        raise RuntimeError(f"Bybit error: {d.get('retMsg')}")
-    rows = d["result"]["list"]
-    bars = []
-    for row in reversed(rows):
-        t = int(row[0]) // 1000
-        o, h, l, c = float(row[1]), float(row[2]), float(row[3]), float(row[4])
-        if closed_only and t + 300 > now:
-            continue
-        bars.append({"t": t, "o": o, "h": h, "l": l, "c": c})
-    if len(bars) < 120:
-        return None
-    if fresh and bars[-1]["t"] < now - 10 * 60:
-        return None
-    return bars
-
-
-def fetch_yahoo_bars(symbol, now, rng="2d", closed_only=False, fresh=True):
-    url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
-        + urllib.parse.quote(symbol)
-        + f"?interval=5m&range={rng}"
-    )
-    d = http_get_json(url, timeout=30)
+    d = json.loads(urllib.request.urlopen(req, timeout=60).read())
     r = d["chart"]["result"][0]
     q = r["indicators"]["quote"][0]
     bars = []
@@ -93,32 +38,22 @@ def fetch_yahoo_bars(symbol, now, rng="2d", closed_only=False, fresh=True):
             continue
         if closed_only and t + 300 > now:
             continue
-        bars.append({"t": int(t), "o": float(o), "h": float(h), "l": float(l), "c": float(c)})
+        bars.append({"t": t, "o": o, "h": h, "l": l, "c": c})
     if len(bars) < 120:
         return None
     if fresh and bars[-1]["t"] < now - 20 * 60:
-        return None
+        return None                # рынок закрыт или данные устарели
     return bars
 
-
 def get_bars(cfg, now, rng="2d", closed_only=False, fresh=True):
-    if cfg.get("source") in ("bybit", "bybit_paxg") and cfg.get("bybit_symbol"):
+    for sym in cfg["yahoo"]:
         try:
-            bars = fetch_bybit_bars(cfg["bybit_symbol"], now, limit=350, closed_only=closed_only, fresh=fresh)
+            bars = fetch_bars(sym, now, rng, closed_only, fresh)
             if bars:
-                return f"bybit:{cfg['bybit_symbol']}", bars
+                return sym, bars
         except Exception as e:
-            print("Нет данных Bybit", cfg["bybit_symbol"], e)
-
-    for sym in cfg.get("yahoo", []):
-        try:
-            bars = fetch_yahoo_bars(sym, now, rng, closed_only, fresh)
-            if bars:
-                return f"yahoo:{sym}", bars
-        except Exception as e:
-            print("Нет данных Yahoo", sym, e)
+            print("Нет данных", sym, e)
     return None, None
-
 
 def swings(bars, n):
     highs, lows = [], []
@@ -134,45 +69,11 @@ def swings(bars, n):
             lows.append((i, l))
     return highs, lows
 
-
 def pf(x):
     return f"{x:.2f}"
 
-
-def calc_quality_score(pull_ratio, back, risk, tp1_dist, spread):
-    score = 20
-
-    if back == 0:
-        score += 20
-    elif back == 1:
-        score += 10
-
-    mid_diff = abs(pull_ratio - 0.40)
-    if mid_diff <= 0.08:
-        score += 20
-    elif mid_diff <= 0.15:
-        score += 12
-    else:
-        score += 6
-
-    if spread > 0:
-        ratio_to_spread = tp1_dist / spread
-        if ratio_to_spread >= 5:
-            score += 20
-        elif ratio_to_spread >= 2.5:
-            score += 12
-        else:
-            score += 4
-    else:
-        score += 15
-
-    if risk > 0:
-        score += 15
-
-    return max(10, min(95, int(round(score))))
-
-
-def check(bars, highs, lows, direction, spread=0.0):
+def check(bars, highs, lows, direction):
+    """Проверка сетапа. Возвращает (сигнал или None, список (ok, текст) для разбора)."""
     last = len(bars) - 1
     sell = direction == "SELL"
     pts, opp = (lows, highs) if sell else (highs, lows)
@@ -253,58 +154,36 @@ def check(bars, highs, lows, direction, spread=0.0):
     if (c <= tps[0]) if sell else (c >= tps[0]):
         log.append((False, f"Цена уже ушла дальше TP1 (сейчас {pf(c)})"))
         return None, log
-
-    pull_ratio = pull / leg
-    tp1_dist = abs(tps[0] - level)
-    score = calc_quality_score(pull_ratio, back, risk, tp1_dist, spread)
-
-    log.append((True, f"Цена дошла до уровня {pf(level)}: сигнал (качество {score}%)"))
-    sig = {
-        "dir": direction,
-        "entry": level,
-        "sl": sl,
-        "tps": tps,
-        "risk": risk,
-        "level": level,
-        "t": bars[f]["t"],
-        "back": back,
-        "pull_pct": round(pull_ratio * 100),
-        "score": score,
-        "key": f"{direction}:{bars[i]['t']}",
-    }
+    log.append((True, f"Цена дошла до уровня {pf(level)}: сигнал"))
+    sig = {"dir": direction, "entry": level, "sl": sl, "tps": tps, "risk": risk,
+           "level": level, "t": bars[f]["t"], "back": back,
+           "key": f"{direction}:{bars[i]['t']}"}
     return sig, log
 
-
-def detect(bars, spread=0.0):
+def detect(bars):
     bars = bars[-WINDOW:]
     if len(bars) < 40:
         return None
     highs, lows = swings(bars, SWING_N)
     for d in ("SELL", "BUY"):
-        sig, _ = check(bars, highs, lows, d, spread=spread)
+        sig, _ = check(bars, highs, lows, d)
         if sig:
             return sig
     return None
 
-
 def format_signal(cfg, sig):
     word = "ЛОНГ" if sig["dir"] == "BUY" else "ШОРТ"
     t = sig["tps"]
-    return (
-        f"{word}\n\n{cfg['title']}\n"
-        f"Оценка сетапа: {sig['score']}% (откат {sig['pull_pct']}%)\n\n"
-        f"Зона входа: {pf(sig['entry'])}\n\n"
-        f"Цели:\n→ TP1: {pf(t[0])}\n→ TP2: {pf(t[1])}\n→ TP3: {pf(t[2])}\n\n"
-        f"Стоп: {pf(sig['sl'])}"
-    )
-
+    return (f"{word}\n\n{cfg['title']}\n\nЗона входа: {pf(sig['entry'])}\n\n"
+            f"Цели:\n→ TP1: {pf(t[0])}\n→ TP2: {pf(t[1])}\n→ TP3: {pf(t[2])}\n\n"
+            f"Стоп: {pf(sig['sl'])}")
 
 def fmt_dt(t):
     dt = datetime.fromtimestamp(t, timezone.utc) + timedelta(hours=TZ_OFFSET)
     return dt.strftime("%d.%m %H:%M")
 
-
 def parse_at(text, now):
+    """'ЧЧ:ММ' или 'ДД.ММ ЧЧ:ММ' по времени Тбилиси -> секунды UTC, либо None."""
     text = text.strip()
     if not text:
         return None
@@ -325,55 +204,42 @@ def parse_at(text, now):
     except Exception:
         return None
 
-
-def scan_setups(bars, spread=0.0, hours=SCAN_HOURS):
+def scan_setups(bars, hours=SCAN_HOURS):
     seen, out = set(), []
     n = len(bars)
     for k in range(max(60, n - hours * 12), n):
-        sig = detect(bars[:k + 1], spread=spread)
+        sig = detect(bars[:k + 1])
         if sig and sig["key"] not in seen:
             seen.add(sig["key"])
             out.append((bars[k]["t"], sig))
     return out
 
-
 def format_status(name, cfg, src, bars):
     highs, lows = swings(bars[-WINDOW:], SWING_N)
     hi = pf(highs[-1][1]) if highs else "нет"
     lo = pf(lows[-1][1]) if lows else "нет"
-    return (
-        f"🔧 Проверка M5 • {name} (ручной запуск)\n"
-        f"Источник: {src}, последняя свеча {fmt_dt(bars[-1]['t'])} (Тбилиси)\n"
-        f"Цена: {pf(bars[-1]['c'])}\n"
-        f"Последний Swing High: {hi} • Swing Low: {lo}"
-    )
+    return (f"🔧 Проверка M5 • {name} (ручной запуск)\n"
+            f"Источник: {src}, последняя свеча {fmt_dt(bars[-1]['t'])} (Тбилиси)\n"
+            f"Цена: {pf(bars[-1]['c'])}\n"
+            f"Последний Swing High: {hi} • Swing Low: {lo}")
 
-
-def format_explain(name, cfg, bars):
+def format_explain(name, bars):
     bw = bars[-WINDOW:]
     highs, lows = swings(bw, SWING_N)
-    spread = cfg.get("spread", 0.0)
-    lines = [
-        f"🔍 Разбор M5 • {name} (до {fmt_dt(bars[-1]['t'])}, Тбилиси)",
-        "",
-        f"Сетапы за последние {SCAN_HOURS} ч:",
-    ]
-    found = scan_setups(bars, spread=spread)
+    lines = [f"🔍 Разбор M5 • {name} (до {fmt_dt(bars[-1]['t'])}, Тбилиси)", "",
+             f"Сетапы за последние {SCAN_HOURS} ч:"]
+    found = scan_setups(bars)
     if not found:
         lines.append("• сетапов не было")
     for t, sig in found:
-        lines.append(
-            f"• {fmt_dt(t)} {'ШОРТ' if sig['dir'] == 'SELL' else 'ЛОНГ'}: "
-            f"уровень {pf(sig['level'])} ({sig['score']}%)"
-        )
+        lines.append(f"• {fmt_dt(t)} {'ШОРТ' if sig['dir'] == 'SELL' else 'ЛОНГ'}: цена дошла до уровня {pf(sig['level'])}")
     lines += ["", "Сейчас:"]
     for d in ("SELL", "BUY"):
-        _, log = check(bw, highs, lows, d, spread=spread)
+        _, log = check(bw, highs, lows, d)
         lines.append("ШОРТ:" if d == "SELL" else "ЛОНГ:")
         for ok, text in log:
             lines.append(("✅ " if ok else "❌ ") + text)
     return "\n".join(lines)
-
 
 def send(text):
     data = urllib.parse.urlencode(
@@ -383,7 +249,6 @@ def send(text):
         f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
     )
 
-
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -391,133 +256,54 @@ def load_state():
     except Exception:
         return {"sent": []}
 
-
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f)
 
-
-def handle(name, cfg, now, manual, at_text, target, quiet_errors=False):
+def handle(name, cfg, now, manual, at_text, target):
     src, bars = get_bars(cfg, now, "5d" if at_text else "2d", closed_only=bool(target))
     if not bars:
-        if not quiet_errors:
-            print(name, ": нет свежих данных (рынок закрыт или источник недоступен)")
+        print(name, ": нет свежих данных (рынок закрыт или источник недоступен)")
         if manual:
             send(f"🔧 {name}: свежих данных нет (рынок закрыт или источник недоступен).")
         return
     if target:
         bars = [b for b in bars if b["t"] + 300 <= target]
         if len(bars) < 120:
-            send(f"🔧 {name}: на это время данных не хватает (мало истории M5).")
+            send(f"🔧 {name}: на это время данных не хватает (Yahoo отдаёт M5 за последние дни).")
             return
     if manual:
         send(format_status(name, cfg, src, bars))
-        send(format_explain(name, cfg, bars))
+        send(format_explain(name, bars))
         if target:
-            return
-    sig = detect(bars, spread=cfg.get("spread", 0.0))
+            return          # разбор прошлого момента: сигналы не шлём
+    sig = detect(bars)
     if not sig:
+        print(name, ": сигнала нет")
         return
-    if sig["score"] < MIN_SIGNAL_SCORE:
-        if not quiet_errors:
-            print(f"{name}: оценка {sig['score']}% ниже порога {MIN_SIGNAL_SCORE}%, пропускаю")
-        return
-
     key = f"{name}:{sig['key']}"
-    with STATE_LOCK:
-        state = load_state()
-        if key in state["sent"]:
-            return
-        age = (now - sig["t"]) / 60
-        if age > MAX_SIGNAL_AGE_MIN:
-            if not quiet_errors:
-                print(f"{name}: сигнал устарел ({age:.0f} мин), не отправляю")
-        else:
-            send(format_signal(cfg, sig))
-            print(name, ": сигнал отправлен:", key)
-        state["sent"] = (state["sent"] + [key])[-100:]
-        save_state(state)
-
-
-class WebhookHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path in ("/", "/health"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"OK")
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def do_POST(self):
-        if self.path != "/tv-webhook":
-            self.send_response(404)
-            self.end_headers()
-            return
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length).decode("utf-8", errors="replace").strip()
-        msg_text = raw
-        secret = ""
-        try:
-            payload = json.loads(raw)
-            if isinstance(payload, dict):
-                secret = str(payload.get("secret", "")).strip()
-                msg_text = str(payload.get("text") or payload.get("message") or raw).strip()
-        except Exception:
-            pass
-
-        if TV_WEBHOOK_SECRET and secret != TV_WEBHOOK_SECRET:
-            self.send_response(403)
-            self.end_headers()
-            self.wfile.write(b"Forbidden")
-            return
-
-        if not msg_text:
-            self.send_response(400)
-            self.end_headers()
-            self.wfile.write(b"Empty message")
-            return
-
-        try:
-            send(f"⚡ TradingView:\n\n{msg_text}")
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"Sent")
-        except Exception as e:
-            print("Ошибка отправки вебхука:", e)
-            self.send_response(500)
-            self.end_headers()
-            self.wfile.write(b"Error")
-
-    def log_message(self, format, *args):
+    state = load_state()
+    if key in state["sent"]:
+        print(name, ": этот сигнал уже отправлялся:", key)
         return
-
-
-def start_webhook_server(port):
-    server = ThreadingHTTPServer(("0.0.0.0", port), WebhookHandler)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
-    print(f"Webhook-сервер запущен на порту {port} (путь /tv-webhook, health /health)")
-
-
-def run_once(manual, at_text, target, quiet_errors=False):
-    now = time.time()
-    errors = []
-    for name, cfg in INSTRUMENTS.items():
+    age = (now - sig["t"]) / 60
+    if age > MAX_SIGNAL_AGE_MIN:
+        print(f"{name}: сигнал устарел ({age:.0f} мин), не отправляю")
+    else:
+        text = format_signal(cfg, sig)
         try:
-            handle(name, cfg, now, manual, at_text, target, quiet_errors=quiet_errors)
+            import stats
+            extra = stats.stats_text(cfg, sig["dir"])
+            if extra:
+                text += "\n\n" + extra
         except Exception as e:
-            print("Ошибка", name, e)
-            errors.append(name)
-    if errors and not quiet_errors:
-        raise SystemExit("Ошибки по инструментам: " + ", ".join(errors))
-
+            print("Статистика недоступна:", e)
+        send(text)
+        print(name, ": сигнал отправлен:", key)
+    state["sent"] = (state["sent"] + [key])[-100:]
+    save_state(state)
 
 def main():
-    if WEBHOOK_PORT > 0:
-        start_webhook_server(WEBHOOK_PORT)
-
     now = time.time()
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
     at_text = os.environ.get("CHECK_AT", "").strip() if manual else ""
@@ -527,15 +313,15 @@ def main():
         if target is None:
             send("🔧 Не понял время. Пиши так: 17:58 или 30.11 17:58 (время Тбилиси).")
             return
-
-    if POLL_INTERVAL > 0 and not manual:
-        print(f"Запуск постоянного цикла проверки каждые {POLL_INTERVAL} сек...")
-        while True:
-            run_once(manual=False, at_text="", target=None, quiet_errors=True)
-            time.sleep(POLL_INTERVAL)
-    else:
-        run_once(manual=manual, at_text=at_text, target=target, quiet_errors=False)
-
+    errors = []
+    for name, cfg in INSTRUMENTS.items():
+        try:
+            handle(name, cfg, now, manual, at_text, target)
+        except Exception as e:
+            print("Ошибка", name, e)
+            errors.append(name)
+    if errors:
+        raise SystemExit("Ошибки по инструментам: " + ", ".join(errors))
 
 if __name__ == "__main__":
     main()
