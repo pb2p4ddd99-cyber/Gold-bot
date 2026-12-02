@@ -18,7 +18,8 @@ ZONE = 0.1               # «дошла до уровня»: в пределах
 SL_BUFFER = 0.1          # запас стопа за экстремум отката: 10% от размера отката
 TP_R = (0.5, 1.0, 1.5)   # TP1, TP2, TP3 в долях размера стопа (как в твоём образце)
 MAX_SWING_AGE = 72       # уровень не старше N свечей M5 (72 = 6 часов)
-MAX_SIGNAL_AGE_MIN = 15  # не отправлять сигнал старше N минут
+MAX_SIGNAL_AGE_MIN = 30  # не отправлять сигнал старше N минут
+CATCHUP_BARS = 6         # при опоздании запуска проверяем последние N свечей (6 = 30 минут)
 TZ_OFFSET = 4            # часовой пояс для времени в разборе (Тбилиси = +4)
 STATE_FILE = "state.json"
 WINDOW = 240             # сколько последних свечей использовать
@@ -277,20 +278,30 @@ def handle(name, cfg, now, manual, at_text, target):
         send(format_explain(name, bars))
         if target:
             return          # разбор прошлого момента: сигналы не шлём
-    sig = detect(bars)
-    if not sig:
+    state = load_state()
+    n = len(bars)
+    found = None
+    for k in range(max(60, n - CATCHUP_BARS), n):
+        sig = detect(bars[:k + 1])
+        if sig and f"{name}:{sig['key']}" not in state["sent"]:
+            found = sig                      # берём самый свежий неотправленный сетап
+    if not found:
         print(name, ": сигнала нет")
         return
+    sig = found
     key = f"{name}:{sig['key']}"
-    state = load_state()
-    if key in state["sent"]:
-        print(name, ": этот сигнал уже отправлялся:", key)
-        return
+    sell = sig["dir"] == "SELL"
+    cur = bars[-1]["c"]
     age = (now - sig["t"]) / 60
+    gone = (cur <= sig["tps"][0]) if sell else (cur >= sig["tps"][0])
     if age > MAX_SIGNAL_AGE_MIN:
         print(f"{name}: сигнал устарел ({age:.0f} мин), не отправляю")
+    elif gone:
+        print(f"{name}: цена уже ушла дальше TP1 (сейчас {pf(cur)}), не отправляю")
     else:
         text = format_signal(cfg, sig)
+        if age > 7:
+            text += f"\n\n⏱ Касание было {age:.0f} мин назад, сейчас цена {pf(cur)}"
         try:
             import stats
             extra = stats.stats_text(cfg, sig["dir"])
